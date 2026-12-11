@@ -3,7 +3,7 @@ nemo_fileroller_sources = [
     'nemo-fileroller.c',
 ]
 
-libnemo_fileroller = shared_library('nemo-fileroller',
+libnemo_fileroller = shared_library('aronnax-fileroller',
     nemo_fileroller_sources,
     include_directories: rootInclude,
     dependencies: [

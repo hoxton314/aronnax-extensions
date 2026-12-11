@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # Arch: matches what the AUR packages are built and used on.
+    container: archlinux:base-devel
+
+    steps:
+      - name: Install git
+        run: pacman -Syu --noconfirm --needed git
+
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies (Aronnax from the AUR)
+        run: .github/scripts/install-deps.sh
+
+      - name: Check versions
+        run: .github/scripts/check-versions.sh
+
+      - name: Build the ported extensions
+        run: |
+          grep -v -e '^#' -e '^$' ported | while read -r ext; do
+            echo "::group::$ext"
+            arch-meson "$ext" "build-$ext"
+            meson compile -C "build-$ext"
+            DESTDIR="$PWD/root" meson install -C "build-$ext" --quiet
+            echo "::endgroup::"
+          done
+          find root -type f | sort

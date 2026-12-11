@@ -1,0 +1,148 @@
+name: Release
+
+# Push a tag `vX.Y.Z` (matching the version of every extension listed in `ported`):
+#   1. `draft` checks the version and creates a DRAFT GitHub release.
+#   2. `linux` stages the source tarball, renders the AUR PKGBUILD with the real checksum,
+#      builds the packages with makepkg and uploads the tarball to the draft.
+#   3. `publish` waits for manual approval (environment `aur`), then publishes the GitHub
+#      release and pushes the PKGBUILD to the AUR (pkgbase aronnax-extensions).
+# A pre-release tag (anything with a `-`) gets a GitHub pre-release only, no AUR package.
+# See docs/RELEASING.md.
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  draft:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches the extensions' version
+        id: version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          .github/scripts/check-versions.sh "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          case "$version" in
+            *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      - name: Create draft GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --verify-tag \
+              --draft --prerelease="$PRERELEASE" --title "Aronnax extensions v${VERSION}" --generate-notes
+
+  linux:
+    needs: draft
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+
+    steps:
+      # Without git in the container, checkout downloads a tarball with no .git, and
+      # stage-release.sh needs `git archive`.
+      - name: Install git
+        run: pacman -Syu --noconfirm --needed git
+
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies (Aronnax from the AUR)
+        run: .github/scripts/install-deps.sh github-cli
+
+      # makepkg refuses to run as root, which the container is.
+      - name: Stage release and test the AUR packages
+        env:
+          VERSION: ${{ needs.draft.outputs.version }}
+          PRERELEASE: ${{ needs.draft.outputs.prerelease }}
+        run: |
+          chown -R builder "$GITHUB_WORKSPACE"
+          install -d -o builder /tmp/release
+          runuser -u builder -- git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          runuser -u builder -- .github/scripts/stage-release.sh "$VERSION" /tmp/release
+          if [ "$PRERELEASE" != true ]; then
+            runuser -u builder -- .github/scripts/test-pkgbuild.sh /tmp/release "$VERSION"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: |
+            /tmp/release/aronnax-extensions-*.tar.gz
+            /tmp/release/aur/PKGBUILD
+            /tmp/release/aur/.SRCINFO
+          include-hidden-files: true
+          if-no-files-found: error
+
+      - name: Upload the tarball to the draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.draft.outputs.version }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          gh release upload "$GITHUB_REF_NAME" "/tmp/release/aronnax-extensions-${VERSION}.tar.gz" -R "$GITHUB_REPOSITORY" --clobber
+
+  publish:
+    needs: [draft, linux]
+    runs-on: ubuntu-latest
+    # Protected environment: requires a reviewer to approve before this job starts.
+    environment:
+      name: aur
+      url: https://aur.archlinux.org/pkgbase/aronnax-extensions
+
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PRERELEASE: ${{ needs.draft.outputs.prerelease }}
+        run: |
+          if [ "$PRERELEASE" = true ]; then
+            gh release edit "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
+          else
+            gh release edit "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --draft=false --latest
+          fi
+
+      - name: Check the public tarball matches the PKGBUILD
+        if: needs.draft.outputs.prerelease != 'true'
+        env:
+          VERSION: ${{ needs.draft.outputs.version }}
+        run: |
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/aronnax-extensions-${VERSION}.tar.gz"
+          expected=$(sed -n "s/^sha256sums=('\(.*\)')/\1/p" release/aur/PKGBUILD)
+          actual=$(curl -fsSL --retry 5 --retry-delay 3 "$url" | sha256sum | cut -d' ' -f1)
+          echo "expected $expected"
+          echo "actual   $actual"
+          [ "$expected" = "$actual" ] || { echo "::error::published tarball does not match the PKGBUILD checksum"; exit 1; }
+
+      - name: Publish to AUR
+        if: needs.draft.outputs.prerelease != 'true'
+        uses: KSXGitHub/github-actions-deploy-aur@v4.1.2
+        with:
+          pkgname: aronnax-extensions
+          pkgbuild: ./release/aur/PKGBUILD
+          commit_username: ${{ secrets.AUR_USERNAME }}
+          commit_email: ${{ secrets.AUR_EMAIL }}
+          ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          commit_message: "Update to v${{ needs.draft.outputs.version }}"

@@ -1,6 +1,6 @@
-project('nemo-fileroller',
+project('aronnax-fileroller',
     'c',
-    version: '6.8.2',
+    version: '0.1.0',
     meson_version: '>=0.56.0'
 )
 
@@ -15,7 +15,7 @@ config = configuration_data()
 ################################################################################
 # Find libnemo-extensions
 
-libnemo = dependency('libnemo-extension', version: '>=2.0.0')
+libnemo = dependency('libaronnax-extension', version: '>=2.0.0')
 libnemo_extension_dir = libnemo.get_variable(pkgconfig: 'extensiondir')
 libnemo_extension_ver = libnemo.version().split('.')
 
